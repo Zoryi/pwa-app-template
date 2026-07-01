@@ -1,0 +1,120 @@
+name: Rebuild APK on Develop
+
+on:
+  workflow_dispatch:
+    inputs:
+      slug:
+        required: true
+        type: string
+      prompt:
+        required: true
+        type: string
+      appName:
+        required: false
+        type: string
+      bump_major:
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+
+      - name: Resolve version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LAST=$(gh release list --limit 50 --json tagName --jq '[.[].tagName | select(startswith("v")) | .[1:] | split(".") | map(tonumber)] | sort | last | join(".")' 2>/dev/null || echo "")
+          if [ -z "$LAST" ]; then
+            MAJOR=1; MINOR=0; PATCH=0
+          else
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$LAST"
+          fi
+          if [ "${{ inputs.bump_major }}" = "true" ]; then
+            MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0
+          else
+            MINOR=$((MINOR + 1)); PATCH=0
+          fi
+          echo "version=${MAJOR}.${MINOR}.${PATCH}" >> "$GITHUB_OUTPUT"
+          echo "versionCode=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Android SDK
+        run: |
+          ANDROID_SDK=/opt/android-sdk
+          mkdir -p $ANDROID_SDK
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/clt.zip
+          unzip -q /tmp/clt.zip -d /tmp/clt && mkdir -p $ANDROID_SDK/cmdline-tools
+          mv /tmp/clt/cmdline-tools $ANDROID_SDK/cmdline-tools/latest && rm -rf /tmp/clt /tmp/clt.zip
+          yes | $ANDROID_SDK/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null 2>&1
+          $ANDROID_SDK/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" >/dev/null 2>&1
+          echo "ANDROID_HOME=$ANDROID_SDK" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK" >> $GITHUB_ENV
+          echo "$ANDROID_SDK/cmdline-tools/latest/bin" >> $GITHUB_PATH
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Inject version into build.gradle
+        run: |
+          sed -i "s/versionCode [0-9]*/versionCode ${{ steps.version.outputs.versionCode }}/" android/app/build.gradle
+          sed -i "s/versionName \".*\"/versionName \"${{ steps.version.outputs.version }}\"/" android/app/build.gradle
+
+      - name: Generate app icons
+        run: |
+          mkdir -p public/icons
+          if [ ! -f public/favicon.svg ]; then
+            echo '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" fill="#6366f1" rx="64"/><text x="256" y="300" text-anchor="middle" fill="white" font-size="200" font-family="sans-serif">&#10003;</text></svg>' > public/favicon.svg
+            echo "Created fallback favicon.svg"
+          fi
+          node -e "
+            import sharp from 'sharp';
+            sharp('public/favicon.svg').resize(512).toFile('public/icons/icon-512x512.png')
+              .then(() => console.log('SVG -> PNG 512x512 done'))
+              .catch(e => { console.error(e.message); process.exit(1); });
+          "
+          node scripts/generate-android-icons.js
+
+      - name: Build web assets
+        run: npm run build
+
+      - name: Sync Capacitor
+        run: npx cap sync android
+
+      - name: Compile APK
+        run: |
+          cd android && chmod +x gradlew && ./gradlew assembleDebug
+          APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+          APK_DST="app/build/outputs/apk/debug/${{ inputs.slug }}-v${{ steps.version.outputs.version }}.apk"
+          cp "$APK_SRC" "$APK_DST"
+
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.version.outputs.version }}"
+          APK="android/app/build/outputs/apk/debug/${{ inputs.slug }}-v${{ steps.version.outputs.version }}.apk"
+          NOTES='${{ inputs.prompt }}'
+          gh release create "$TAG" "$APK" \
+            --title "$TAG" \
+            --notes "$NOTES" \
+            --target develop

@@ -1,0 +1,275 @@
+name: Autonomous AI Agent
+
+on:
+  repository_dispatch:
+    types: [launch_ai_agent]
+  workflow_dispatch:
+    inputs:
+      prompt:
+        required: true
+        type: string
+      slug:
+        required: true
+        type: string
+      branch:
+        required: false
+        type: string
+      appName:
+        required: false
+        type: string
+      escaped_prompt:
+        required: false
+        type: string
+      gemini_api_key:
+        required: false
+        type: string
+      zen_api_key:
+        required: false
+        type: string
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.branch || github.event.client_payload.branch || github.ref }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Setup Android SDK
+        run: |
+          ANDROID_SDK=/opt/android-sdk
+          mkdir -p $ANDROID_SDK
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/clt.zip
+          unzip -q /tmp/clt.zip -d /tmp/clt && mkdir -p $ANDROID_SDK/cmdline-tools
+          mv /tmp/clt/cmdline-tools $ANDROID_SDK/cmdline-tools/latest && rm -rf /tmp/clt /tmp/clt.zip
+          yes | $ANDROID_SDK/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null 2>&1
+          $ANDROID_SDK/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" >/dev/null 2>&1
+          echo "ANDROID_HOME=$ANDROID_SDK" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK" >> $GITHUB_ENV
+          echo "$ANDROID_SDK/cmdline-tools/latest/bin" >> $GITHUB_PATH
+
+      - name: Install aider-chat
+        run: pip install aider-chat
+
+      - name: Configure Git
+        run: |
+          git config user.name "AI Agent"
+          git config user.email "agent@ia.com"
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Resolve version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LAST=$(gh release list --limit 50 --json tagName --jq '[.[].tagName | select(startswith("v")) | .[1:] | split(".") | map(tonumber)] | sort | last | join(".")' 2>/dev/null || echo "")
+          if [ -z "$LAST" ]; then
+            echo "version=0.1.0" >> "$GITHUB_OUTPUT"
+          else
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$LAST"
+            echo "version=${MAJOR}.${MINOR}.$((PATCH + 1))" >> "$GITHUB_OUTPUT"
+          fi
+          echo "versionCode=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+      - name: Inject version into build.gradle
+        run: |
+          sed -i "s/versionCode [0-9]*/versionCode ${{ steps.version.outputs.versionCode }}/" android/app/build.gradle
+          sed -i "s/versionName \".*\"/versionName \"${{ steps.version.outputs.version }}\"/" android/app/build.gradle
+
+      - name: Sync app name & package to Android sources
+        run: |
+          SLUG='${{ github.event.inputs.slug || github.event.client_payload.slug }}'
+          APP_NAME='${{ github.event.inputs.appName || github.event.client_payload.appName }}'
+          SANITIZED_SLUG=$(echo "$SLUG" | tr -cd 'a-zA-Z0-9')
+          PKG="com.${SANITIZED_SLUG}.app"
+
+          node -e "
+          const fs = require('fs');
+          const path = require('path');
+          const slug = '$SLUG';
+          const pkg = '$PKG';
+          const name = '$APP_NAME';
+
+          let gradle = fs.readFileSync('android/app/build.gradle', 'utf8');
+          let newGradle = gradle
+            .replace(/namespace = \"com\.pwatemplate\.app\"/, 'namespace = \"' + pkg + '\"')
+            .replace(/applicationId \"com\.pwatemplate\.app\"/, 'applicationId \"' + pkg + '\"');
+          if (newGradle !== gradle) {
+            fs.writeFileSync('android/app/build.gradle', newGradle);
+            console.log('build.gradle => ' + pkg);
+          }
+
+          let cfg = JSON.parse(fs.readFileSync('capacitor.config.json', 'utf8'));
+          cfg.appId = pkg;
+          cfg.appName = name;
+          fs.writeFileSync('capacitor.config.json', JSON.stringify(cfg, null, 2) + '\n');
+          console.log('capacitor.config.json => ' + pkg + ' / ' + name);
+
+          let xml = fs.readFileSync('android/app/src/main/res/values/strings.xml', 'utf8');
+          let newXml = xml
+            .replace(/(<string name=\"app_name\">)[^<]+(<\/string>)/, '\$1' + name + '\$2')
+            .replace(/(<string name=\"title_activity_main\">)[^<]+(<\/string>)/, '\$1' + name + '\$2');
+          if (newXml !== xml) {
+            fs.writeFileSync('android/app/src/main/res/values/strings.xml', newXml);
+            console.log('strings.xml => ' + name);
+          }
+
+          const templateDir = 'android/app/src/main/java/com/pwatemplate/app';
+          if (fs.existsSync(templateDir)) {
+            const newDir = 'android/app/src/main/java/com/' + slug + '/app';
+            fs.mkdirSync(newDir, { recursive: true });
+            fs.readdirSync(templateDir).filter(f => f.endsWith('.java')).forEach(f => {
+              let content = fs.readFileSync(path.join(templateDir, f), 'utf8');
+              content = content.replace(/package com\.pwatemplate\.app;/, 'package ' + pkg + ';');
+              fs.writeFileSync(path.join(newDir, f), content);
+            });
+            fs.rmSync('android/app/src/main/java/com/pwatemplate', { recursive: true, force: true });
+            console.log('Java files moved: com/pwatemplate/app => com/' + slug + '/app');
+          } else {
+            console.log('Java files already at com/' + slug + '/app, skipping move');
+          }
+          "
+
+      - name: Remove template test before aider
+        run: rm -f src/app.test.jsx
+
+      - name: Create .aiderignore
+        run: |
+          cat > .aiderignore << 'EOF'
+          android/
+          node_modules/
+          EOF
+
+      - name: Round 1 - Generate (no auto-test)
+        continue-on-error: true
+        env:
+          GEMINI_API_KEY: ${{ github.event.inputs.gemini_api_key || github.event.client_payload.gemini_api_key }}
+          ZEN_API_KEY: ${{ github.event.inputs.zen_api_key || github.event.client_payload.zen_api_key }}
+        run: |
+          PROMPT='${{ github.event.inputs.escaped_prompt || github.event.client_payload.escaped_prompt }}'
+          echo "=== Round 1: Gemini ==="
+          timeout 30m aider --model gemini/gemini-3.5-flash \
+            --verbose \
+            --message "$PROMPT" \
+            --yes 2>&1 | tee /tmp/aider_gemini_r1.log
+          GEMINI_EXIT=${PIPESTATUS[0]}
+          if [ $GEMINI_EXIT -eq 124 ] || grep -qiE "(429|quota|rate.limit|RESOURCE_EXHAUSTED)" /tmp/aider_gemini_r1.log 2>/dev/null; then
+            echo "=== Round 1: Gemini quota → Zen fallback ==="
+            timeout 30m aider --model openai/big-pickle \
+              --openai-api-base https://opencode.ai/zen/v1 \
+              --openai-api-key "$ZEN_API_KEY" \
+              --verbose \
+              --edit-format diff \
+              --message "$PROMPT" \
+              --yes 2>&1 | tee /tmp/aider_zen_r1.log
+          fi
+          echo "=== Round 1 done ==="
+
+      - name: Round 2 - Complete + validate (with auto-test)
+        continue-on-error: true
+        env:
+          GEMINI_API_KEY: ${{ github.event.inputs.gemini_api_key || github.event.client_payload.gemini_api_key }}
+          ZEN_API_KEY: ${{ github.event.inputs.zen_api_key || github.event.client_payload.zen_api_key }}
+        run: |
+          PROMPT='${{ github.event.inputs.escaped_prompt || github.event.client_payload.escaped_prompt }}'
+          echo "=== Round 2: Gemini ==="
+          timeout 30m aider --model gemini/gemini-3.5-flash \
+            --verbose \
+            --auto-test \
+            --message "Many source files have already been created. Now complete and fix the work from the original request. IMPORTANT: Never add a second \`export const\`, \`export function\`, or \`export default\` declaration for a name that already exists — always modify the existing declaration in place.\n\n$PROMPT\n\nFocus on: updating src/App.jsx routing to use the new pages, fixing any failing tests (avoid nested Router wrappers around <App />), ensuring everything compiles and all tests pass." \
+            --test-cmd "npm install && npm run test && npm run build" \
+            --yes 2>&1 | tee /tmp/aider_gemini_r2.log
+          GEMINI_EXIT=${PIPESTATUS[0]}
+          if [ $GEMINI_EXIT -eq 124 ] || grep -qiE "(429|quota|rate.limit|RESOURCE_EXHAUSTED)" /tmp/aider_gemini_r2.log 2>/dev/null; then
+            echo "=== Round 2: Gemini quota → Zen fallback ==="
+            timeout 30m aider --model openai/big-pickle \
+              --openai-api-base https://opencode.ai/zen/v1 \
+              --openai-api-key "$ZEN_API_KEY" \
+              --edit-format diff \
+              --verbose \
+              --auto-test \
+              --message "Many source files have already been created. Now complete and fix the work from the original request. IMPORTANT: Never add a second \`export const\`, \`export function\`, or \`export default\` declaration for a name that already exists — always modify the existing declaration in place.\n\n$PROMPT\n\nFocus on: updating src/App.jsx routing to use the new pages, fixing any failing tests (avoid nested Router wrappers around <App />), ensuring everything compiles and all tests pass." \
+              --test-cmd "npm install && npm run test && npm run build" \
+              --yes 2>&1 | tee /tmp/aider_zen_r2.log
+          fi
+          echo "=== Round 2 done ==="
+
+      - name: Run tests
+        continue-on-error: true
+        run: npm install && npm run test
+
+      - name: Generate app icons
+        run: |
+          mkdir -p public/icons
+          if [ ! -f public/favicon.svg ]; then
+            echo '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" fill="#6366f1" rx="64"/><text x="256" y="300" text-anchor="middle" fill="white" font-size="200" font-family="sans-serif">&#10003;</text></svg>' > public/favicon.svg
+            echo "Created fallback favicon.svg"
+          fi
+          node -e "
+            import sharp from 'sharp';
+            sharp('public/favicon.svg').resize(512).toFile('public/icons/icon-512x512.png')
+              .then(() => console.log('SVG -> PNG 512x512 done'))
+              .catch(e => { console.error(e.message); process.exit(1); });
+          "
+          node scripts/generate-android-icons.js
+
+      - name: Build web assets
+        run: npm run build
+
+      - name: Sync Capacitor
+        run: npx cap sync android
+
+      - name: Compile APK
+        run: |
+          cd android && chmod +x gradlew && ./gradlew assembleDebug
+          SLUG="${{ github.event.inputs.slug || github.event.client_payload.slug }}"
+          VER="${{ steps.version.outputs.version }}"
+          RN="${{ github.run_number }}"
+          APK_DST="app/build/outputs/apk/debug/${SLUG}-v${VER}-ai.${RN}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK_DST"
+
+      - name: Commit generated code
+        run: |
+          BRANCH="${{ github.event.inputs.branch || github.event.client_payload.branch }}"
+          git add -A
+          PROMPT='${{ github.event.inputs.escaped_prompt || github.event.client_payload.escaped_prompt }}'
+          git diff --cached --quiet || git commit -m "AI Agent: $PROMPT"
+          git push origin "${BRANCH:-$(git rev-parse --abbrev-ref HEAD)}"
+
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SLUG="${{ github.event.inputs.slug || github.event.client_payload.slug }}"
+          BRANCH="${{ github.event.inputs.branch || github.event.client_payload.branch }}"
+          VER="${{ steps.version.outputs.version }}"
+          RN="${{ github.run_number }}"
+          RELEASE_TAG="v${VER}"
+          [ -n "$BRANCH" ] && RELEASE_TAG="${BRANCH////-}-${{ github.run_number }}"
+          APK="android/app/build/outputs/apk/debug/${SLUG}-v${VER}-ai.${RN}.apk"
+          NOTES='${{ github.event.inputs.escaped_prompt || github.event.client_payload.escaped_prompt }}'
+          gh release create "$RELEASE_TAG" "$APK" \
+            --title "v${VER}-ai.${RN}${BRANCH:+ ($BRANCH)}" \
+            --notes "$NOTES" \
+            --target "${BRANCH:-$(git rev-parse --abbrev-ref HEAD)}"
